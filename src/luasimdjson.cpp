@@ -583,41 +583,53 @@ static decode_outcome run_protected_convert(lua_State *L, int convert_fn_index,
 }
 
 static LUA_SIMDJSON_NOINLINE decode_outcome
-parse_value(lua_State *L, decode_vm_state *vm_state, const char *json_str,
-            size_t json_str_len, int max_depth, size_t desired_buffer_size) {
+parse_input_value(lua_State *L, decode_vm_state *vm_state, const char *input,
+                  size_t input_len, bool from_file, int max_depth,
+                  size_t desired_buffer_size) {
   decode_state_lease lease(vm_state, desired_buffer_size);
   if (lease.state == nullptr) {
     return {decode_status::allocation_failed, simdjson::SUCCESS, 0};
   }
   reusable_decode_state &state = *lease.state;
 
-  if (json_str_len > std::numeric_limits<size_t>::max() - SIMDJSON_PADDING) {
-    return {decode_status::input_too_large, simdjson::SUCCESS, 0};
-  }
-
-  size_t base_capacity =
-      json_str_len > desired_buffer_size ? json_str_len : desired_buffer_size;
-  size_t required_capacity = base_capacity + SIMDJSON_PADDING;
-  if (state.parse_buffer_capacity < required_capacity) {
-    state.parse_buffer.reset();
-    state.parse_buffer_capacity = 0;
-    char *replacement = new (std::nothrow) char[required_capacity];
-    if (replacement == nullptr) {
-      return {decode_status::allocation_failed, simdjson::SUCCESS, 0};
+  simdjson::padded_string_view padded_view;
+  if (from_file) {
+    if (std::memchr(input, '\0', input_len) != nullptr) {
+      return {decode_status::simdjson_error, simdjson::IO_ERROR, 0};
     }
-    state.parse_buffer.reset(replacement);
-    state.parse_buffer_capacity = required_capacity;
+    if (auto error =
+            simdjson::padded_string::load(input).get(state.file_parse_buffer);
+        error) {
+      return {decode_status::simdjson_error, error, 0};
+    }
+    padded_view = state.file_parse_buffer;
+  } else {
+    if (input_len > std::numeric_limits<size_t>::max() - SIMDJSON_PADDING) {
+      return {decode_status::input_too_large, simdjson::SUCCESS, 0};
+    }
+    size_t base_capacity =
+        input_len > desired_buffer_size ? input_len : desired_buffer_size;
+    size_t required_capacity = base_capacity + SIMDJSON_PADDING;
+    if (state.parse_buffer_capacity < required_capacity) {
+      state.parse_buffer.reset();
+      state.parse_buffer_capacity = 0;
+      char *replacement = new (std::nothrow) char[required_capacity];
+      if (replacement == nullptr) {
+        return {decode_status::allocation_failed, simdjson::SUCCESS, 0};
+      }
+      state.parse_buffer.reset(replacement);
+      state.parse_buffer_capacity = required_capacity;
+    }
+    if (input_len > 0) {
+      std::memcpy(state.parse_buffer.get(), input, input_len);
+    }
+    std::memset(state.parse_buffer.get() + input_len, 0, SIMDJSON_PADDING);
+    padded_view = simdjson::padded_string_view(
+        state.parse_buffer.get(), input_len, state.parse_buffer_capacity);
   }
 
-  if (json_str_len > 0) {
-    std::memcpy(state.parse_buffer.get(), json_str, json_str_len);
-  }
-  std::memset(state.parse_buffer.get() + json_str_len, 0, SIMDJSON_PADDING);
-  simdjson::padded_string_view padded_view(
-      state.parse_buffer.get(), json_str_len, state.parse_buffer_capacity);
-
-  if (auto error = ensure_ondemand_parser_ready(state.parser, json_str_len,
-                                                desired_buffer_size, max_depth);
+  if (auto error = ensure_ondemand_parser_ready(
+          state.parser, padded_view.size(), desired_buffer_size, max_depth);
       error) {
     return {decode_status::simdjson_error, error, 0};
   }
@@ -631,48 +643,12 @@ parse_value(lua_State *L, decode_vm_state *vm_state, const char *json_str,
                                max_depth);
 }
 
-static LUA_SIMDJSON_NOINLINE decode_outcome parse_file_value(
-    lua_State *L, decode_vm_state *vm_state, const char *json_file,
-    size_t json_file_len, int max_depth, size_t desired_buffer_size) {
-  decode_state_lease lease(vm_state, desired_buffer_size);
-  if (lease.state == nullptr) {
-    return {decode_status::allocation_failed, simdjson::SUCCESS, 0};
-  }
-  reusable_decode_state &state = *lease.state;
-
-  if (std::memchr(json_file, '\0', json_file_len) != nullptr) {
-    return {decode_status::simdjson_error, simdjson::IO_ERROR, 0};
-  }
-
-  if (auto error =
-          simdjson::padded_string::load(json_file).get(state.file_parse_buffer);
-      error) {
-    return {decode_status::simdjson_error, error, 0};
-  }
-
-  if (auto error = ensure_ondemand_parser_ready(state.parser,
-                                                state.file_parse_buffer.size(),
-                                                desired_buffer_size, max_depth);
-      error) {
-    return {decode_status::simdjson_error, error, 0};
-  }
-
-  ondemand::document doc;
-  if (auto error = state.parser.iterate(state.file_parse_buffer).get(doc);
-      error) {
-    return {decode_status::simdjson_error, error, 0};
-  }
-
-  return run_protected_convert(L, lua_upvalueindex(2), &doc, nullptr,
-                               max_depth);
-}
-
-static int parse(lua_State *L) {
+static int parse_entry(lua_State *L, bool from_file) {
   int argument_count = lua_gettop(L);
   luaL_argcheck(L, argument_count >= 1 && argument_count <= 2, 1,
                 "expected 1 or 2 arguments");
-  size_t json_str_len = 0;
-  const char *json_str = luaL_checklstring(L, 1, &json_str_len);
+  size_t input_len = 0;
+  const char *input = luaL_checklstring(L, 1, &input_len);
 
   int max_depth = read_max_decode_depth(L);
   size_t desired_buffer_size = read_decode_buffer_size(L);
@@ -683,8 +659,9 @@ static int parse(lua_State *L) {
 
   decode_vm_state *vm_state = get_decode_vm_state(L);
   const int initial_top = lua_gettop(L);
-  decode_outcome outcome = parse_value(L, vm_state, json_str, json_str_len,
-                                       max_depth, desired_buffer_size);
+  decode_outcome outcome =
+      parse_input_value(L, vm_state, input, input_len, from_file, max_depth,
+                        desired_buffer_size);
   if (outcome.status != decode_status::ok) {
     if (outcome.status != decode_status::lua_error) {
       lua_settop(L, initial_top);
@@ -695,33 +672,9 @@ static int parse(lua_State *L) {
   return 1;
 }
 
-static int parse_file(lua_State *L) {
-  int argument_count = lua_gettop(L);
-  luaL_argcheck(L, argument_count >= 1 && argument_count <= 2, 1,
-                "expected 1 or 2 arguments");
-  size_t json_file_len = 0;
-  const char *json_file = luaL_checklstring(L, 1, &json_file_len);
+static int parse(lua_State *L) { return parse_entry(L, false); }
 
-  int max_depth = read_max_decode_depth(L);
-  size_t desired_buffer_size = read_decode_buffer_size(L);
-  if (argument_count == 2) {
-    luaL_checktype(L, 2, LUA_TTABLE);
-    parse_decode_options(L, 2, max_depth, desired_buffer_size);
-  }
-
-  decode_vm_state *vm_state = get_decode_vm_state(L);
-  const int initial_top = lua_gettop(L);
-  decode_outcome outcome = parse_file_value(
-      L, vm_state, json_file, json_file_len, max_depth, desired_buffer_size);
-  if (outcome.status != decode_status::ok) {
-    if (outcome.status != decode_status::lua_error) {
-      lua_settop(L, initial_top);
-    }
-    return raise_decode_error(L, outcome);
-  }
-
-  return 1;
-}
+static int parse_file(lua_State *L) { return parse_entry(L, true); }
 
 static int set_max_decode_depth(lua_State *L) {
   int max_depth = check_decode_depth(L, 1, "maximum decode depth");
@@ -814,8 +767,8 @@ static int active_implementation(lua_State *L) {
 class ParsedObject {
 private:
   simdjson::padded_string json_string;
+  ondemand::parser parser;
   ondemand::document doc;
-  std::unique_ptr<ondemand::parser> parser;
 
   ParsedObject() = default;
 
@@ -825,10 +778,15 @@ public:
   ~ParsedObject() = default;
   ondemand::document *get_doc() { return &(this->doc); }
 
-  static LUA_SIMDJSON_NOINLINE decode_outcome create_from_string(
-      const char *json_str, size_t json_str_len, ParsedObject **out) noexcept {
+  static LUA_SIMDJSON_NOINLINE decode_outcome create(
+      const char *input, size_t input_len, bool from_file,
+      ParsedObject **out) noexcept {
     *out = nullptr;
-    if (json_str_len > std::numeric_limits<size_t>::max() - SIMDJSON_PADDING) {
+    if (from_file) {
+      if (std::memchr(input, '\0', input_len) != nullptr) {
+        return {decode_status::simdjson_error, simdjson::IO_ERROR, 0};
+      }
+    } else if (input_len > std::numeric_limits<size_t>::max() - SIMDJSON_PADDING) {
       return {decode_status::input_too_large, simdjson::SUCCESS, 0};
     }
 
@@ -837,50 +795,20 @@ public:
       return {decode_status::allocation_failed, simdjson::SUCCESS, 0};
     }
 
-    obj->parser.reset(new (std::nothrow) ondemand::parser{});
-    if (!obj->parser) {
-      return {decode_status::allocation_failed, simdjson::SUCCESS, 0};
+    if (from_file) {
+      if (auto error =
+              simdjson::padded_string::load(input).get(obj->json_string);
+          error) {
+        return {decode_status::simdjson_error, error, 0};
+      }
+    } else {
+      obj->json_string = simdjson::padded_string(input, input_len);
+      if (obj->json_string.data() == nullptr) {
+        return {decode_status::allocation_failed, simdjson::SUCCESS, 0};
+      }
     }
 
-    obj->json_string = simdjson::padded_string(json_str, json_str_len);
-    if (obj->json_string.data() == nullptr) {
-      return {decode_status::allocation_failed, simdjson::SUCCESS, 0};
-    }
-
-    if (auto error = obj->parser->iterate(obj->json_string).get(obj->doc);
-        error) {
-      return {decode_status::simdjson_error, error, 0};
-    }
-
-    *out = obj.release();
-    return {decode_status::ok, simdjson::SUCCESS, 0};
-  }
-
-  static LUA_SIMDJSON_NOINLINE decode_outcome
-  create_from_file(const char *json_file, size_t json_file_len,
-                   ParsedObject **out) noexcept {
-    *out = nullptr;
-    if (std::memchr(json_file, '\0', json_file_len) != nullptr) {
-      return {decode_status::simdjson_error, simdjson::IO_ERROR, 0};
-    }
-
-    std::unique_ptr<ParsedObject> obj(new (std::nothrow) ParsedObject());
-    if (!obj) {
-      return {decode_status::allocation_failed, simdjson::SUCCESS, 0};
-    }
-
-    obj->parser.reset(new (std::nothrow) ondemand::parser{});
-    if (!obj->parser) {
-      return {decode_status::allocation_failed, simdjson::SUCCESS, 0};
-    }
-
-    if (auto error =
-            simdjson::padded_string::load(json_file).get(obj->json_string);
-        error) {
-      return {decode_status::simdjson_error, error, 0};
-    }
-
-    if (auto error = obj->parser->iterate(obj->json_string).get(obj->doc);
+    if (auto error = obj->parser.iterate(obj->json_string).get(obj->doc);
         error) {
       return {decode_status::simdjson_error, error, 0};
     }
@@ -899,9 +827,9 @@ static int ParsedObject_delete(lua_State *L) {
   return 0;
 }
 
-static int ParsedObject_open(lua_State *L) {
-  size_t json_str_len = 0;
-  const char *json_str = luaL_checklstring(L, 1, &json_str_len);
+static int ParsedObject_open_entry(lua_State *L, bool from_file) {
+  size_t input_len = 0;
+  const char *input = luaL_checklstring(L, 1, &input_len);
 
   ParsedObject **slot = reinterpret_cast<ParsedObject **>(
       lua_newuserdata(L, sizeof(ParsedObject *)));
@@ -910,29 +838,19 @@ static int ParsedObject_open(lua_State *L) {
   lua_setmetatable(L, -2);
 
   decode_outcome outcome =
-      ParsedObject::create_from_string(json_str, json_str_len, slot);
+      ParsedObject::create(input, input_len, from_file, slot);
   if (outcome.status != decode_status::ok) {
     return raise_decode_error(L, outcome);
   }
   return 1;
 }
 
+static int ParsedObject_open(lua_State *L) {
+  return ParsedObject_open_entry(L, false);
+}
+
 static int ParsedObject_open_file(lua_State *L) {
-  size_t json_file_len = 0;
-  const char *json_file = luaL_checklstring(L, 1, &json_file_len);
-
-  ParsedObject **slot = reinterpret_cast<ParsedObject **>(
-      lua_newuserdata(L, sizeof(ParsedObject *)));
-  *slot = nullptr;
-  luaL_getmetatable(L, LUA_MYOBJECT);
-  lua_setmetatable(L, -2);
-
-  decode_outcome outcome =
-      ParsedObject::create_from_file(json_file, json_file_len, slot);
-  if (outcome.status != decode_status::ok) {
-    return raise_decode_error(L, outcome);
-  }
-  return 1;
+  return ParsedObject_open_entry(L, true);
 }
 
 struct in_use_guard {
