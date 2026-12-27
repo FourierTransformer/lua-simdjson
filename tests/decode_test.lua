@@ -1087,83 +1087,50 @@ t:test("guards ParsedObject:atPointer against reentrant traversal in __gc finali
     end
 end)
 
-t:test("repairs partially initialized internal metatables and safely formats activeImplementation", function()
+t:test("safely formats activeImplementation and registers decode VM state metatable", function()
     local reg = debug.getregistry()
-    local fallback_meta = reg["simdjson.fallback_decode_state"]
-    local lease_meta = reg["simdjson.decode_vm_lease"]
-    tested.assert({expected = "table", actual = type(fallback_meta)})
-    tested.assert({expected = "table", actual = type(lease_meta)})
-
-    local lease_key = nil
-    local saved_lease_ud = nil
-    for k, v in pairs(reg) do
-        if type(k) == "userdata" and type(v) == "userdata" and debug.getmetatable(v) == lease_meta then
-            lease_key = k
-            saved_lease_ud = v
-            break
-        end
-    end
-    tested.assert_truthy({actual = lease_key})
-
-    -- Simulate LUA_ERRMEM interrupting ensure_decode_vm_lease after luaL_newmetatable
-    -- registered the tables in LUA_REGISTRYINDEX but before __gc was assigned
-    fallback_meta.__gc = nil
-    lease_meta.__gc = nil
-    reg[lease_key] = nil
-
-    local ok_parse, parsed = pcall(simdjson.parse, '{"ok":true}')
-    if not reg[lease_key] and saved_lease_ud then
-        reg[lease_key] = saved_lease_ud
-    end
-    tested.assert({expected = true, actual = ok_parse})
-    tested.assert({expected = true, actual = parsed.ok})
-    tested.assert({expected = "function", actual = type(reg["simdjson.fallback_decode_state"].__gc)})
-    tested.assert({expected = "function", actual = type(reg["simdjson.decode_vm_lease"].__gc)})
+    local vm_meta = reg["simdjson.decode_vm_state"]
+    tested.assert({expected = "table", actual = type(vm_meta)})
+    tested.assert({expected = "function", actual = type(vm_meta.__gc)})
 
     local impl = simdjson.activeImplementation()
     tested.assert({expected = "string", actual = type(impl)})
     tested.assert({expected = true, actual = impl:match("^.+ %(.+%)$") ~= nil})
 end)
 
-t:test("prevents finalized VM lease from re-binding TLS decoder state during LIFO shutdown", function()
+t:test("falls back cleanly when decode VM state is finalized during LIFO shutdown", function()
     local reg = debug.getregistry()
-    local lease_meta = reg["simdjson.decode_vm_lease"]
-    tested.assert({expected = "table", actual = type(lease_meta)})
+    local vm_meta = reg["simdjson.decode_vm_state"]
+    tested.assert({expected = "table", actual = type(vm_meta)})
 
-    -- Reset TLS buffer to 0 then prime it to 1024 + 64
+    -- Prime VM decode buffer to 1024 + 64
     local big = '{"pad":"' .. string.rep("a", 4096) .. '"}'
     simdjson.parse(big, {bufferSize = 1024})
     simdjson.parse('{"prime":true}', {bufferSize = 1024})
     tested.assert({expected = 1024 + 64, actual = simdjson._debugDecodeCapacities().parseBuffer})
 
-    local lease_key = nil
-    local lease_ud = nil
+    local vm_ud = nil
     for k, v in pairs(reg) do
-        if type(k) == "userdata" and type(v) == "userdata" and debug.getmetatable(v) == lease_meta then
-            lease_key = k
-            lease_ud = v
+        if type(k) == "userdata" and type(v) == "userdata" and debug.getmetatable(v) == vm_meta then
+            vm_ud = v
             break
         end
     end
-    tested.assert_truthy({actual = lease_ud})
+    tested.assert_truthy({actual = vm_ud})
 
-    -- Simulate lua_close LIFO finalization where decode_vm_lease_gc runs before
+    -- Simulate lua_close LIFO finalization where decode_vm_state_gc runs before
     -- an earlier-created object's __gc finalizer calls simdjson.parse
-    lease_meta.__gc(lease_ud)
+    vm_meta.__gc(vm_ud)
+    -- Double-finalization must also be a safe no-op
+    vm_meta.__gc(vm_ud)
 
     local post_gc = simdjson.parse('{"post_gc":true}', {bufferSize = 2048})
     tested.assert({expected = true, actual = post_gc.post_gc})
-    -- Because lease_ud was finalized, the decode must use the fallback state
-    -- and leave tls_decode_state untouched (parseBuffer still 1024 + 64)
     local caps_after_finalized = simdjson._debugDecodeCapacities()
     tested.assert({expected = false, actual = caps_after_finalized.inUse})
-    tested.assert({expected = 1024 + 64, actual = caps_after_finalized.parseBuffer})
-
-    -- Re-initialize a fresh VM lease and verify normal TLS leasing resumes
-    reg[lease_key] = nil
-    local resumed = simdjson.parse('{"resumed":true}', {bufferSize = 2048})
-    tested.assert({expected = true, actual = resumed.resumed})
-    tested.assert({expected = 2048 + 64, actual = simdjson._debugDecodeCapacities().parseBuffer})
+    tested.assert({expected = 0, actual = caps_after_finalized.parseBuffer})
+    tested.assert({expected = 0, actual = caps_after_finalized.fileBuffer})
+    tested.assert({expected = 0, actual = caps_after_finalized.parserCapacity})
 end)
 
 return t

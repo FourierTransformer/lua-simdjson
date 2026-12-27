@@ -18,10 +18,7 @@
 
 #define LUA_SIMDJSON_NAME "simdjson"
 #define LUA_SIMDJSON_VERSION "1.0.1"
-#define LUA_SIMDJSON_MAX_DECODE_DEPTH_KEY "simdjson.maxDecodeDepth"
-#define LUA_SIMDJSON_DECODE_BUFFER_SIZE_KEY "simdjson.decodeBufferSize"
-#define LUA_SIMDJSON_DECODE_LEASE_META "simdjson.decode_vm_lease"
-#define LUA_SIMDJSON_FALLBACK_STATE_META "simdjson.fallback_decode_state"
+#define LUA_SIMDJSON_VM_STATE_META "simdjson.decode_vm_state"
 #define DEFAULT_MAX_DECODE_DEPTH static_cast<int>(simdjson::DEFAULT_MAX_DEPTH)
 #define MAX_DECODE_DEPTH static_cast<int>(simdjson::DEFAULT_MAX_DEPTH)
 #define DEFAULT_DECODE_BUFFER_SIZE (16 * 1024)
@@ -38,6 +35,7 @@ using namespace simdjson;
 
 enum class decode_status {
   ok,
+  lua_error,
   simdjson_error,
   unknown_json_type,
   depth_exceeded,
@@ -78,6 +76,8 @@ static int raise_decode_error(lua_State *L, const decode_outcome &outcome) {
   switch (outcome.status) {
   case decode_status::ok:
     return 1;
+  case decode_status::lua_error:
+    return lua_error(L);
   case decode_status::simdjson_error:
     return luaL_error(L, "%s", simdjson::error_message(outcome.error));
   case decode_status::unknown_json_type:
@@ -119,17 +119,7 @@ static void luaL_setfuncs(lua_State *L, const luaL_Reg *l, int nup) {
 }
 #endif
 
-static int decode_vm_lease_key_anchor = 0;
-static int decode_active_thread_key_anchor = 0;
-static int max_decode_depth_key_anchor = 0;
-static int decode_buffer_size_key_anchor = 0;
-static int parsed_object_meta_key_anchor = 0;
-static int parsed_object_threads_key_anchor = 0;
-
-struct decode_vm_lease {
-  lua_State *active_thread;
-  bool finalized;
-};
+static int decode_vm_state_key_anchor = 0;
 
 struct reusable_decode_state {
   ondemand::parser parser;
@@ -137,112 +127,57 @@ struct reusable_decode_state {
   size_t parse_buffer_capacity = 0;
   simdjson::padded_string file_parse_buffer;
   bool in_use = false;
-  decode_vm_lease *owner_vm = nullptr;
 };
 
-thread_local reusable_decode_state tls_decode_state;
+struct decode_vm_state {
+  reusable_decode_state state;
+  int max_depth;
+  size_t buffer_size;
+  bool finalized;
+};
 
-static int decode_vm_lease_gc(lua_State *L) {
-  decode_vm_lease *vm_lease =
-      reinterpret_cast<decode_vm_lease *>(lua_touserdata(L, 1));
-  if (vm_lease != nullptr) {
-    vm_lease->finalized = true;
-    vm_lease->active_thread = nullptr;
-    if (tls_decode_state.owner_vm == vm_lease) {
-      tls_decode_state.in_use = false;
-      tls_decode_state.owner_vm = nullptr;
-    }
+static_assert(alignof(decode_vm_state) <= alignof(double) ||
+                  alignof(decode_vm_state) <= alignof(void *),
+              "decode_vm_state must fit Lua userdata alignment");
+
+static int decode_vm_state_gc(lua_State *L) {
+  auto *vm = reinterpret_cast<decode_vm_state *>(lua_touserdata(L, 1));
+  if (vm != nullptr && !vm->finalized) {
+    vm->finalized = true;
+    vm->state.~reusable_decode_state();
   }
   return 0;
 }
 
-static int fallback_decode_state_gc(lua_State *L) {
-  reusable_decode_state **slot =
-      reinterpret_cast<reusable_decode_state **>(lua_touserdata(L, 1));
-  if (slot != nullptr && *slot != nullptr) {
-    delete *slot;
-    *slot = nullptr;
-  }
-  return 0;
-}
-
-static decode_vm_lease *ensure_decode_vm_lease(lua_State *L) {
-  lua_pushlightuserdata(L, &decode_vm_lease_key_anchor);
+static void push_decode_vm_state(lua_State *L) {
+  lua_pushlightuserdata(L, &decode_vm_state_key_anchor);
   lua_rawget(L, LUA_REGISTRYINDEX);
-  decode_vm_lease *vm_lease =
-      reinterpret_cast<decode_vm_lease *>(lua_touserdata(L, -1));
-  lua_pop(L, 1);
-  if (vm_lease != nullptr) {
-    return vm_lease;
+  if (lua_touserdata(L, -1) != nullptr) {
+    return;
   }
-
-  lua_pushlightuserdata(L, &decode_active_thread_key_anchor);
-  lua_pushboolean(L, 0);
-  lua_rawset(L, LUA_REGISTRYINDEX);
-
-  luaL_newmetatable(L, LUA_SIMDJSON_FALLBACK_STATE_META);
-  lua_pushcfunction(L, fallback_decode_state_gc);
-  lua_setfield(L, -2, "__gc");
   lua_pop(L, 1);
 
-  vm_lease = reinterpret_cast<decode_vm_lease *>(
-      lua_newuserdata(L, sizeof(decode_vm_lease)));
-  vm_lease->active_thread = nullptr;
-  vm_lease->finalized = false;
-  luaL_newmetatable(L, LUA_SIMDJSON_DECODE_LEASE_META);
-  lua_pushcfunction(L, decode_vm_lease_gc);
+  auto *vm = reinterpret_cast<decode_vm_state *>(
+      lua_newuserdata(L, sizeof(decode_vm_state)));
+  vm->finalized = true;
+  luaL_newmetatable(L, LUA_SIMDJSON_VM_STATE_META);
+  lua_pushcfunction(L, decode_vm_state_gc);
   lua_setfield(L, -2, "__gc");
   lua_setmetatable(L, -2);
 
-  lua_pushlightuserdata(L, &decode_vm_lease_key_anchor);
+  new (&vm->state) reusable_decode_state();
+  vm->max_depth = DEFAULT_MAX_DECODE_DEPTH;
+  vm->buffer_size = DEFAULT_DECODE_BUFFER_SIZE;
+  vm->finalized = false;
+
+  lua_pushlightuserdata(L, &decode_vm_state_key_anchor);
   lua_pushvalue(L, -2);
   lua_rawset(L, LUA_REGISTRYINDEX);
-  lua_pop(L, 1);
-  return vm_lease;
 }
 
-static void write_active_decode_thread(decode_vm_lease *vm_lease, lua_State *L,
-                                       bool active) {
-  if (vm_lease == nullptr) {
-    return;
-  }
-  if (!active) {
-    vm_lease->active_thread = nullptr;
-    if (L == nullptr || lua_status(L) != 0 || !lua_checkstack(L, 2)) {
-      return;
-    }
-    lua_pushlightuserdata(L, &decode_active_thread_key_anchor);
-    lua_pushboolean(L, 0);
-    lua_rawset(L, LUA_REGISTRYINDEX);
-    return;
-  }
-  if (L == nullptr || !lua_checkstack(L, 2)) {
-    return;
-  }
-  lua_pushlightuserdata(L, &decode_active_thread_key_anchor);
-  lua_pushthread(L);
-  vm_lease->active_thread = L;
-  lua_rawset(L, LUA_REGISTRYINDEX);
-}
-
-static bool is_decode_active_on_call_stack(lua_State *L, int start_level) {
-  if (L == nullptr || lua_status(L) != 0) {
-    return false;
-  }
-  lua_Debug ar;
-  for (int level = start_level; lua_getstack(L, level, &ar) != 0; ++level) {
-    if (!lua_checkstack(L, 1)) {
-      return true;
-    }
-    if (lua_getinfo(L, "f", &ar) != 0) {
-      lua_CFunction fn = lua_tocfunction(L, -1);
-      lua_pop(L, 1);
-      if (fn == parse || fn == parse_file) {
-        return true;
-      }
-    }
-  }
-  return false;
+static decode_vm_state *get_decode_vm_state(lua_State *L) {
+  return reinterpret_cast<decode_vm_state *>(
+      lua_touserdata(L, lua_upvalueindex(1)));
 }
 
 static void shrink_decode_buffers(reusable_decode_state &state,
@@ -260,72 +195,28 @@ static void shrink_decode_buffers(reusable_decode_state &state,
 
 struct decode_state_lease {
   reusable_decode_state *state;
-  reusable_decode_state **fallback_slot;
-  decode_vm_lease *owner_vm;
-  lua_State *lease_thread;
+  std::unique_ptr<reusable_decode_state> fallback;
   size_t desired_buffer_size;
-  int fallback_index;
-  bool using_tls;
+  bool using_vm_state;
 
-  decode_state_lease(lua_State *L, decode_vm_lease *vm_lease,
-                     size_t buffer_size)
-      : desired_buffer_size(buffer_size) {
-    lua_State *prev_thread =
-        (tls_decode_state.in_use && tls_decode_state.owner_vm != nullptr)
-            ? tls_decode_state.owner_vm->active_thread
-            : nullptr;
-    int start_level = (prev_thread == L) ? 1 : 0;
-    bool can_use_tls =
-        (vm_lease != nullptr && !vm_lease->finalized) &&
-        (!tls_decode_state.in_use ||
-         !is_decode_active_on_call_stack(prev_thread, start_level));
-    if (can_use_tls) {
-      if (tls_decode_state.owner_vm != nullptr &&
-          tls_decode_state.owner_vm != vm_lease &&
-          tls_decode_state.owner_vm->active_thread != nullptr) {
-        write_active_decode_thread(tls_decode_state.owner_vm,
-                                   tls_decode_state.owner_vm->active_thread,
-                                   false);
-      }
-      write_active_decode_thread(vm_lease, L, true);
-      tls_decode_state.in_use = true;
-      tls_decode_state.owner_vm = vm_lease;
-      state = &tls_decode_state;
-      fallback_slot = nullptr;
-      owner_vm = vm_lease;
-      lease_thread = L;
-      fallback_index = 0;
-      using_tls = true;
+  decode_state_lease(decode_vm_state *vm, size_t buffer_size) noexcept
+      : state(nullptr), desired_buffer_size(buffer_size),
+        using_vm_state(false) {
+    if (vm != nullptr && !vm->finalized && !vm->state.in_use) {
+      vm->state.in_use = true;
+      state = &vm->state;
+      using_vm_state = true;
       shrink_decode_buffers(*state, desired_buffer_size);
     } else {
-      reusable_decode_state **slot = reinterpret_cast<reusable_decode_state **>(
-          lua_newuserdata(L, sizeof(reusable_decode_state *)));
-      *slot = nullptr;
-      luaL_getmetatable(L, LUA_SIMDJSON_FALLBACK_STATE_META);
-      lua_setmetatable(L, -2);
-      fallback_index = lua_gettop(L);
-      *slot = new (std::nothrow) reusable_decode_state();
-      state = *slot;
-      fallback_slot = slot;
-      owner_vm = nullptr;
-      lease_thread = L;
-      using_tls = false;
+      fallback.reset(new (std::nothrow) reusable_decode_state());
+      state = fallback.get();
     }
   }
 
   ~decode_state_lease() {
-    if (using_tls) {
+    if (using_vm_state) {
       shrink_decode_buffers(*state, desired_buffer_size);
-      write_active_decode_thread(owner_vm, lease_thread, false);
-      tls_decode_state.in_use = false;
-      tls_decode_state.owner_vm = nullptr;
-    } else if (fallback_slot != nullptr) {
-      delete *fallback_slot;
-      *fallback_slot = nullptr;
-      if (lease_thread != nullptr && fallback_index > 0 &&
-          lua_gettop(lease_thread) >= fallback_index) {
-        lua_remove(lease_thread, fallback_index);
-      }
+      state->in_use = false;
     }
   }
 };
@@ -420,45 +311,13 @@ static void parse_decode_options(lua_State *L, int table_index, int &max_depth,
 }
 
 static int read_max_decode_depth(lua_State *L) {
-  lua_pushlightuserdata(L, &max_decode_depth_key_anchor);
-  lua_rawget(L, LUA_REGISTRYINDEX);
-  int max_depth = DEFAULT_MAX_DECODE_DEPTH;
-  if (lua_type(L, -1) == LUA_TNUMBER) {
-    lua_Number value = lua_tonumber(L, -1);
-    if (std::isfinite(value) && std::floor(value) == value && value >= 1 &&
-        value <= MAX_DECODE_DEPTH) {
-      max_depth = static_cast<int>(value);
-    }
-  }
-  lua_pop(L, 1);
-  return max_depth;
-}
-
-static void write_max_decode_depth(lua_State *L, int max_depth) {
-  lua_pushlightuserdata(L, &max_decode_depth_key_anchor);
-  lua_pushinteger(L, max_depth);
-  lua_rawset(L, LUA_REGISTRYINDEX);
+  decode_vm_state *vm = get_decode_vm_state(L);
+  return vm != nullptr ? vm->max_depth : DEFAULT_MAX_DECODE_DEPTH;
 }
 
 static size_t read_decode_buffer_size(lua_State *L) {
-  lua_pushlightuserdata(L, &decode_buffer_size_key_anchor);
-  lua_rawget(L, LUA_REGISTRYINDEX);
-  size_t buffer_size = DEFAULT_DECODE_BUFFER_SIZE;
-  if (lua_type(L, -1) == LUA_TNUMBER) {
-    lua_Number value = lua_tonumber(L, -1);
-    if (std::isfinite(value) && std::floor(value) == value && value >= 1 &&
-        value <= MAX_DECODE_BUFFER_SIZE) {
-      buffer_size = static_cast<size_t>(value);
-    }
-  }
-  lua_pop(L, 1);
-  return buffer_size;
-}
-
-static void write_decode_buffer_size(lua_State *L, size_t buffer_size) {
-  lua_pushlightuserdata(L, &decode_buffer_size_key_anchor);
-  lua_pushinteger(L, static_cast<lua_Integer>(buffer_size));
-  lua_rawset(L, LUA_REGISTRYINDEX);
+  decode_vm_state *vm = get_decode_vm_state(L);
+  return vm != nullptr ? vm->buffer_size : DEFAULT_DECODE_BUFFER_SIZE;
 }
 
 #define DECODE_TRY(expr, out)                                                  \
@@ -674,10 +533,59 @@ static bool convert_ondemand_element_to_table(lua_State *L, T &element,
 
 #undef DECODE_TRY
 
+static_assert(std::is_trivially_destructible<ondemand::document>::value &&
+                  std::is_trivially_destructible<ondemand::value>::value &&
+                  std::is_trivially_destructible<ondemand::array>::value &&
+                  std::is_trivially_destructible<ondemand::object>::value &&
+                  std::is_trivially_destructible<ondemand::field>::value &&
+                  std::is_trivially_destructible<ondemand::number>::value,
+              "ondemand types used inside lua_pcall must be trivially destructible");
+
+struct convert_call_args {
+  ondemand::document *doc;
+  ondemand::value *val;
+  decode_context *context;
+};
+
+static int convert_element_protected(lua_State *L) {
+  auto *args = reinterpret_cast<convert_call_args *>(lua_touserdata(L, 1));
+  bool ok =
+      (args->doc != nullptr)
+          ? convert_ondemand_element_to_table(L, *args->doc, *args->context)
+          : convert_ondemand_element_to_table(L, *args->val, *args->context);
+  return ok ? 1 : 0;
+}
+
+static decode_outcome run_protected_convert(lua_State *L, int convert_fn_index,
+                                            ondemand::document *doc,
+                                            ondemand::value *val,
+                                            int max_depth) {
+  if (!lua_checkstack(L, 2)) {
+    return {decode_status::stack_overflow, simdjson::SUCCESS, 0};
+  }
+  const int initial_top = lua_gettop(L);
+  decode_context context{max_depth};
+  convert_call_args args{doc, val, &context};
+  lua_pushvalue(L, convert_fn_index);
+  lua_pushlightuserdata(L, &args);
+  if (lua_pcall(L, 1, 1, 0) != 0) {
+    return {decode_status::lua_error, simdjson::SUCCESS, 0};
+  }
+  if (context.status != decode_status::ok) {
+    lua_settop(L, initial_top);
+    return {context.status, context.error, context.detail};
+  }
+  if (doc != nullptr && !doc->at_end()) {
+    lua_settop(L, initial_top);
+    return {decode_status::simdjson_error, simdjson::TRAILING_CONTENT, 0};
+  }
+  return {decode_status::ok, simdjson::SUCCESS, 0};
+}
+
 static LUA_SIMDJSON_NOINLINE decode_outcome
-parse_value(lua_State *L, decode_vm_lease *vm_lease, const char *json_str,
+parse_value(lua_State *L, decode_vm_state *vm_state, const char *json_str,
             size_t json_str_len, int max_depth, size_t desired_buffer_size) {
-  decode_state_lease lease(L, vm_lease, desired_buffer_size);
+  decode_state_lease lease(vm_state, desired_buffer_size);
   if (lease.state == nullptr) {
     return {decode_status::allocation_failed, simdjson::SUCCESS, 0};
   }
@@ -719,25 +627,14 @@ parse_value(lua_State *L, decode_vm_lease *vm_lease, const char *json_str,
     return {decode_status::simdjson_error, error, 0};
   }
 
-  const int initial_top = lua_gettop(L);
-  decode_context context{max_depth};
-  if (!convert_ondemand_element_to_table(L, doc, context)) {
-    lua_settop(L, initial_top);
-    return {context.status, context.error, context.detail};
-  }
-
-  if (!doc.at_end()) {
-    lua_settop(L, initial_top);
-    return {decode_status::simdjson_error, simdjson::TRAILING_CONTENT, 0};
-  }
-
-  return {decode_status::ok, simdjson::SUCCESS, 0};
+  return run_protected_convert(L, lua_upvalueindex(2), &doc, nullptr,
+                               max_depth);
 }
 
 static LUA_SIMDJSON_NOINLINE decode_outcome parse_file_value(
-    lua_State *L, decode_vm_lease *vm_lease, const char *json_file,
+    lua_State *L, decode_vm_state *vm_state, const char *json_file,
     size_t json_file_len, int max_depth, size_t desired_buffer_size) {
-  decode_state_lease lease(L, vm_lease, desired_buffer_size);
+  decode_state_lease lease(vm_state, desired_buffer_size);
   if (lease.state == nullptr) {
     return {decode_status::allocation_failed, simdjson::SUCCESS, 0};
   }
@@ -766,19 +663,8 @@ static LUA_SIMDJSON_NOINLINE decode_outcome parse_file_value(
     return {decode_status::simdjson_error, error, 0};
   }
 
-  const int initial_top = lua_gettop(L);
-  decode_context context{max_depth};
-  if (!convert_ondemand_element_to_table(L, doc, context)) {
-    lua_settop(L, initial_top);
-    return {context.status, context.error, context.detail};
-  }
-
-  if (!doc.at_end()) {
-    lua_settop(L, initial_top);
-    return {decode_status::simdjson_error, simdjson::TRAILING_CONTENT, 0};
-  }
-
-  return {decode_status::ok, simdjson::SUCCESS, 0};
+  return run_protected_convert(L, lua_upvalueindex(2), &doc, nullptr,
+                               max_depth);
 }
 
 static int parse(lua_State *L) {
@@ -795,12 +681,14 @@ static int parse(lua_State *L) {
     parse_decode_options(L, 2, max_depth, desired_buffer_size);
   }
 
-  decode_vm_lease *vm_lease = ensure_decode_vm_lease(L);
+  decode_vm_state *vm_state = get_decode_vm_state(L);
   const int initial_top = lua_gettop(L);
-  decode_outcome outcome = parse_value(L, vm_lease, json_str, json_str_len,
+  decode_outcome outcome = parse_value(L, vm_state, json_str, json_str_len,
                                        max_depth, desired_buffer_size);
   if (outcome.status != decode_status::ok) {
-    lua_settop(L, initial_top);
+    if (outcome.status != decode_status::lua_error) {
+      lua_settop(L, initial_top);
+    }
     return raise_decode_error(L, outcome);
   }
 
@@ -821,12 +709,14 @@ static int parse_file(lua_State *L) {
     parse_decode_options(L, 2, max_depth, desired_buffer_size);
   }
 
-  decode_vm_lease *vm_lease = ensure_decode_vm_lease(L);
+  decode_vm_state *vm_state = get_decode_vm_state(L);
   const int initial_top = lua_gettop(L);
   decode_outcome outcome = parse_file_value(
-      L, vm_lease, json_file, json_file_len, max_depth, desired_buffer_size);
+      L, vm_state, json_file, json_file_len, max_depth, desired_buffer_size);
   if (outcome.status != decode_status::ok) {
-    lua_settop(L, initial_top);
+    if (outcome.status != decode_status::lua_error) {
+      lua_settop(L, initial_top);
+    }
     return raise_decode_error(L, outcome);
   }
 
@@ -835,7 +725,9 @@ static int parse_file(lua_State *L) {
 
 static int set_max_decode_depth(lua_State *L) {
   int max_depth = check_decode_depth(L, 1, "maximum decode depth");
-  write_max_decode_depth(L, max_depth);
+  if (decode_vm_state *vm = get_decode_vm_state(L); vm != nullptr) {
+    vm->max_depth = max_depth;
+  }
   return 0;
 }
 
@@ -846,7 +738,9 @@ static int get_max_decode_depth(lua_State *L) {
 
 static int set_decode_buffer_size(lua_State *L) {
   size_t buffer_size = check_decode_buffer_size(L, 1, "decode buffer size");
-  write_decode_buffer_size(L, buffer_size);
+  if (decode_vm_state *vm = get_decode_vm_state(L); vm != nullptr) {
+    vm->buffer_size = buffer_size;
+  }
   return 0;
 }
 
@@ -856,35 +750,19 @@ static int get_decode_buffer_size(lua_State *L) {
 }
 
 static int debug_decode_capacities(lua_State *L) {
-  decode_vm_lease *caller_vm = ensure_decode_vm_lease(L);
-  lua_State *active_thread =
-      (tls_decode_state.in_use && tls_decode_state.owner_vm != nullptr)
-          ? tls_decode_state.owner_vm->active_thread
-          : nullptr;
-  int start_level = (active_thread == L) ? 1 : 0;
-  bool in_use = tls_decode_state.in_use &&
-                is_decode_active_on_call_stack(active_thread, start_level);
-  if (tls_decode_state.in_use && !in_use) {
-    if (tls_decode_state.owner_vm != nullptr) {
-      lua_State *cleanup_thread =
-          (tls_decode_state.owner_vm == caller_vm) ? L : active_thread;
-      write_active_decode_thread(tls_decode_state.owner_vm, cleanup_thread,
-                                 false);
-    }
-    tls_decode_state.in_use = false;
-    tls_decode_state.owner_vm = nullptr;
-  }
+  decode_vm_state *vm = get_decode_vm_state(L);
+  bool alive = (vm != nullptr && !vm->finalized);
   lua_newtable(L);
   lua_pushinteger(
-      L, static_cast<lua_Integer>(tls_decode_state.parse_buffer_capacity));
+      L, static_cast<lua_Integer>(alive ? vm->state.parse_buffer_capacity : 0));
   lua_setfield(L, -2, "parseBuffer");
-  lua_pushinteger(
-      L, static_cast<lua_Integer>(tls_decode_state.file_parse_buffer.size()));
+  lua_pushinteger(L, static_cast<lua_Integer>(
+                         alive ? vm->state.file_parse_buffer.size() : 0));
   lua_setfield(L, -2, "fileBuffer");
-  lua_pushinteger(L,
-                  static_cast<lua_Integer>(tls_decode_state.parser.capacity()));
+  lua_pushinteger(
+      L, static_cast<lua_Integer>(alive ? vm->state.parser.capacity() : 0));
   lua_setfield(L, -2, "parserCapacity");
-  lua_pushboolean(L, in_use ? 1 : 0);
+  lua_pushboolean(L, (alive && vm->state.in_use) ? 1 : 0);
   lua_setfield(L, -2, "inUse");
   return 1;
 }
@@ -932,29 +810,6 @@ static int active_implementation(lua_State *L) {
 
 // ParsedObject as C++ class
 #define LUA_MYOBJECT "ParsedObject"
-static int ParsedObject_atPointer(lua_State *L);
-
-static int count_cfunction_frames_on_call_stack(lua_State *L, int start_level,
-                                                lua_CFunction target) {
-  if (L == nullptr || lua_status(L) != 0) {
-    return 0;
-  }
-  int count = 0;
-  lua_Debug ar;
-  for (int level = start_level; lua_getstack(L, level, &ar) != 0; ++level) {
-    if (!lua_checkstack(L, 1)) {
-      return count + 1;
-    }
-    if (lua_getinfo(L, "f", &ar) != 0) {
-      lua_CFunction fn = lua_tocfunction(L, -1);
-      lua_pop(L, 1);
-      if (fn == target) {
-        ++count;
-      }
-    }
-  }
-  return count;
-}
 
 class ParsedObject {
 private:
@@ -966,7 +821,6 @@ private:
 
 public:
   bool in_use = false;
-  int active_depth = 0;
 
   ~ParsedObject() = default;
   ondemand::document *get_doc() { return &(this->doc); }
@@ -1036,60 +890,9 @@ public:
   }
 };
 
-static void push_parsed_object_threads_table(lua_State *L) {
-  lua_pushlightuserdata(L, &parsed_object_threads_key_anchor);
-  lua_rawget(L, LUA_REGISTRYINDEX);
-  if (lua_istable(L, -1)) {
-    return;
-  }
-  lua_pop(L, 1);
-
-  lua_newtable(L);
-  lua_newtable(L);
-  lua_pushliteral(L, "v");
-  lua_setfield(L, -2, "__mode");
-  lua_setmetatable(L, -2);
-
-  lua_pushlightuserdata(L, &parsed_object_threads_key_anchor);
-  lua_pushvalue(L, -2);
-  lua_rawset(L, LUA_REGISTRYINDEX);
-}
-
-static lua_State *read_parsed_object_active_thread(lua_State *L,
-                                                   ParsedObject *target) {
-  if (L == nullptr || target == nullptr || !lua_checkstack(L, 3)) {
-    return nullptr;
-  }
-  push_parsed_object_threads_table(L);
-  lua_pushlightuserdata(L, target);
-  lua_rawget(L, -2);
-  lua_State *thread = lua_isthread(L, -1) ? lua_tothread(L, -1) : nullptr;
-  lua_pop(L, 2);
-  return thread;
-}
-
-static void write_parsed_object_active_thread(lua_State *L,
-                                              ParsedObject *target,
-                                              bool active) {
-  if (L == nullptr || target == nullptr || lua_status(L) != 0 ||
-      !lua_checkstack(L, 3)) {
-    return;
-  }
-  push_parsed_object_threads_table(L);
-  lua_pushlightuserdata(L, target);
-  if (active) {
-    lua_pushthread(L);
-  } else {
-    lua_pushnil(L);
-  }
-  lua_rawset(L, -3);
-  lua_pop(L, 1);
-}
-
 static int ParsedObject_delete(lua_State *L) {
   ParsedObject **slot = reinterpret_cast<ParsedObject **>(lua_touserdata(L, 1));
   if (slot != nullptr && *slot != nullptr) {
-    write_parsed_object_active_thread(L, *slot, false);
     delete *slot;
     *slot = nullptr;
   }
@@ -1132,57 +935,28 @@ static int ParsedObject_open_file(lua_State *L) {
   return 1;
 }
 
-struct parsed_object_lease {
-  ParsedObject *obj;
-  lua_State *lease_thread;
-  bool acquired;
-
-  parsed_object_lease(lua_State *L, ParsedObject *target)
-      : obj(target), lease_thread(L), acquired(false) {
-    lua_State *prev_thread =
-        target->in_use ? read_parsed_object_active_thread(L, target) : nullptr;
-    int start_level = (prev_thread == L) ? 1 : 0;
-    int active_frames = count_cfunction_frames_on_call_stack(
-        prev_thread, start_level, ParsedObject_atPointer);
-    if (!target->in_use || active_frames < target->active_depth) {
-      target->active_depth =
-          count_cfunction_frames_on_call_stack(L, 0, ParsedObject_atPointer);
-      target->in_use = true;
-      write_parsed_object_active_thread(L, target, true);
-      acquired = true;
-    }
-  }
-
-  ~parsed_object_lease() {
-    if (acquired && obj != nullptr) {
-      write_parsed_object_active_thread(lease_thread, obj, false);
-      obj->in_use = false;
-      obj->active_depth = 0;
-    }
-  }
+struct in_use_guard {
+  bool &flag;
+  explicit in_use_guard(bool &target) noexcept : flag(target) { flag = true; }
+  ~in_use_guard() { flag = false; }
 };
 
 static LUA_SIMDJSON_NOINLINE decode_outcome
 at_pointer_value(lua_State *L, ParsedObject *object_holder, const char *pointer,
                  size_t pointer_len, int max_depth) {
-  parsed_object_lease lease(L, object_holder);
-  if (!lease.acquired) {
+  if (object_holder->in_use) {
     return {decode_status::object_in_use, simdjson::SUCCESS, 0};
   }
+  in_use_guard guard(object_holder->in_use);
+
   ondemand::document *document = object_holder->get_doc();
-  decode_context context{max_depth};
   if (pointer_len == 0) {
     if (!document->is_alive()) {
       return {decode_status::simdjson_error, simdjson::UNINITIALIZED, 0};
     }
     document->rewind();
-    if (!convert_ondemand_element_to_table(L, *document, context)) {
-      return {context.status, context.error, context.detail};
-    }
-    if (!document->at_end()) {
-      return {decode_status::simdjson_error, simdjson::TRAILING_CONTENT, 0};
-    }
-    return {decode_status::ok, simdjson::SUCCESS, 0};
+    return run_protected_convert(L, lua_upvalueindex(2), document, nullptr,
+                                 max_depth);
   }
 
   ondemand::value returned_element;
@@ -1191,32 +965,16 @@ at_pointer_value(lua_State *L, ParsedObject *object_holder, const char *pointer,
       error) {
     return {decode_status::simdjson_error, error, 0};
   }
-  if (!convert_ondemand_element_to_table(L, returned_element, context)) {
-    return {context.status, context.error, context.detail};
-  }
-  return {decode_status::ok, simdjson::SUCCESS, 0};
-}
-
-static ParsedObject **check_parsed_object(lua_State *L, int index) {
-  void *ud = lua_touserdata(L, index);
-  if (ud != nullptr && lua_getmetatable(L, index) != 0) {
-    lua_pushlightuserdata(L, &parsed_object_meta_key_anchor);
-    lua_rawget(L, LUA_REGISTRYINDEX);
-    int equal = lua_rawequal(L, -1, -2);
-    lua_pop(L, 2);
-    if (equal != 0) {
-      return reinterpret_cast<ParsedObject **>(ud);
-    }
-  }
-  return reinterpret_cast<ParsedObject **>(
-      luaL_checkudata(L, index, LUA_MYOBJECT));
+  return run_protected_convert(L, lua_upvalueindex(2), nullptr,
+                               &returned_element, max_depth);
 }
 
 static int ParsedObject_atPointer(lua_State *L) {
   int argument_count = lua_gettop(L);
   luaL_argcheck(L, argument_count >= 2 && argument_count <= 3, 2,
                 "expected 2 or 3 arguments");
-  ParsedObject **slot = check_parsed_object(L, 1);
+  ParsedObject **slot =
+      reinterpret_cast<ParsedObject **>(luaL_checkudata(L, 1, LUA_MYOBJECT));
   if (slot == nullptr || *slot == nullptr) {
     return luaL_error(L, "invalid ParsedObject");
   }
@@ -1238,7 +996,9 @@ static int ParsedObject_atPointer(lua_State *L) {
   decode_outcome outcome =
       at_pointer_value(L, object_holder, pointer, pointer_len, max_depth);
   if (outcome.status != decode_status::ok) {
-    lua_settop(L, initial_top);
+    if (outcome.status != decode_status::lua_error) {
+      lua_settop(L, initial_top);
+    }
     return raise_decode_error(L, outcome);
   }
 
@@ -1260,23 +1020,18 @@ static const struct luaL_Reg arraylib_m[] = {
     {NULL, NULL}};
 
 int luaopen_simdjson(lua_State *L) {
-  ensure_decode_vm_lease(L);
-  push_parsed_object_threads_table(L);
-  lua_pop(L, 1);
-
   luaL_newmetatable(L, LUA_MYOBJECT);
   lua_pushvalue(L, -1); /* duplicates the metatable */
   lua_setfield(L, -2, "__index");
-  luaL_setfuncs(L, arraylib_m, 0);
-  lua_pushlightuserdata(L, &parsed_object_meta_key_anchor);
-  lua_pushvalue(L, -2);
-  lua_rawset(L, LUA_REGISTRYINDEX);
+  push_decode_vm_state(L);
+  lua_pushcfunction(L, convert_element_protected);
+  luaL_setfuncs(L, arraylib_m, 2);
   lua_pop(L, 1);
 
-  // luaL_newlib(L, luasimdjson);
-
   lua_newtable(L);
-  luaL_setfuncs(L, luasimdjson, 0);
+  push_decode_vm_state(L);
+  lua_pushcfunction(L, convert_element_protected);
+  luaL_setfuncs(L, luasimdjson, 2);
 
   lua_pushlightuserdata(L, NULL);
   lua_setfield(L, -2, "null");
