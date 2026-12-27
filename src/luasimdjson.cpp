@@ -1,4 +1,5 @@
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 // clang-format off
@@ -267,20 +268,25 @@ static size_t check_decode_buffer_size(lua_State *L, int index,
       check_integer(L, index, name, MAX_DECODE_BUFFER_SIZE));
 }
 
-static bool is_known_decode_option(lua_State *L, int index) {
+static bool is_known_decode_option(lua_State *L, int index,
+                                   bool allow_buffer_size) {
   size_t length = 0;
   const char *key = lua_tolstring(L, index, &length);
-  return (length == sizeof("maxDepth") - 1 &&
-          std::memcmp(key, "maxDepth", length) == 0) ||
-         (length == sizeof("bufferSize") - 1 &&
-          std::memcmp(key, "bufferSize", length) == 0);
+  if (length == sizeof("maxDepth") - 1 &&
+      std::memcmp(key, "maxDepth", length) == 0) {
+    return true;
+  }
+  return allow_buffer_size && length == sizeof("bufferSize") - 1 &&
+         std::memcmp(key, "bufferSize", length) == 0;
 }
 
-static void validate_decode_options(lua_State *L, int table_index) {
+static void validate_decode_options(lua_State *L, int table_index,
+                                    bool allow_buffer_size) {
   table_index = absolute_index(L, table_index);
   lua_pushnil(L);
   while (lua_next(L, table_index) != 0) {
-    if (lua_type(L, -2) != LUA_TSTRING || !is_known_decode_option(L, -2)) {
+    if (lua_type(L, -2) != LUA_TSTRING ||
+        !is_known_decode_option(L, -2, allow_buffer_size)) {
       luaL_error(L, "unknown decode option");
     }
     lua_pop(L, 1);
@@ -293,9 +299,9 @@ static void raw_get_field(lua_State *L, int table_index, const char *key) {
 }
 
 static void parse_decode_options(lua_State *L, int table_index, int &max_depth,
-                                 size_t &desired_buffer_size) {
+                                 size_t *desired_buffer_size) {
   table_index = absolute_index(L, table_index);
-  validate_decode_options(L, table_index);
+  validate_decode_options(L, table_index, desired_buffer_size != nullptr);
 
   raw_get_field(L, table_index, "maxDepth");
   if (!lua_isnil(L, -1)) {
@@ -303,11 +309,13 @@ static void parse_decode_options(lua_State *L, int table_index, int &max_depth,
   }
   lua_pop(L, 1);
 
-  raw_get_field(L, table_index, "bufferSize");
-  if (!lua_isnil(L, -1)) {
-    desired_buffer_size = check_decode_buffer_size(L, -1, "bufferSize");
+  if (desired_buffer_size != nullptr) {
+    raw_get_field(L, table_index, "bufferSize");
+    if (!lua_isnil(L, -1)) {
+      *desired_buffer_size = check_decode_buffer_size(L, -1, "bufferSize");
+    }
+    lua_pop(L, 1);
   }
-  lua_pop(L, 1);
 }
 
 static int read_max_decode_depth(lua_State *L) {
@@ -440,10 +448,10 @@ prepare_element_type(T &element, ondemand::json_type &type,
   return true;
 }
 
-template <typename T>
-static LUA_SIMDJSON_NOINLINE bool prepare_array(lua_State *L, T &element,
-                                                ondemand::array &array,
-                                                decode_context &context) {
+template <typename Container, typename Getter>
+static LUA_SIMDJSON_NOINLINE bool
+enter_container(lua_State *L, Getter &&get_container, Container &out,
+                decode_context &context) {
   if (context.current_depth >= context.max_depth) {
     return fail_status(context, decode_status::depth_exceeded,
                        context.max_depth);
@@ -451,24 +459,7 @@ static LUA_SIMDJSON_NOINLINE bool prepare_array(lua_State *L, T &element,
   if (!lua_checkstack(L, DECODE_STACK_SLOTS_PER_TABLE)) {
     return fail_status(context, decode_status::stack_overflow);
   }
-  DECODE_TRY(element.get_array(), array);
-  context.current_depth++;
-  lua_newtable(L);
-  return true;
-}
-
-template <typename T>
-static LUA_SIMDJSON_NOINLINE bool prepare_object(lua_State *L, T &element,
-                                                 ondemand::object &object,
-                                                 decode_context &context) {
-  if (context.current_depth >= context.max_depth) {
-    return fail_status(context, decode_status::depth_exceeded,
-                       context.max_depth);
-  }
-  if (!lua_checkstack(L, DECODE_STACK_SLOTS_PER_TABLE)) {
-    return fail_status(context, decode_status::stack_overflow);
-  }
-  DECODE_TRY(element.get_object(), object);
+  DECODE_TRY(get_container(), out);
   context.current_depth++;
   lua_newtable(L);
   return true;
@@ -489,7 +480,8 @@ static bool convert_ondemand_element_to_table(lua_State *L, T &element,
   switch (type) {
   case ondemand::json_type::array: {
     ondemand::array array;
-    if (!prepare_array(L, element, array, context)) {
+    if (!enter_container(L, [&] { return element.get_array(); }, array,
+                         context)) {
       return false;
     }
 
@@ -508,7 +500,8 @@ static bool convert_ondemand_element_to_table(lua_State *L, T &element,
 
   case ondemand::json_type::object: {
     ondemand::object object;
-    if (!prepare_object(L, element, object, context)) {
+    if (!enter_container(L, [&] { return element.get_object(); }, object,
+                         context)) {
       return false;
     }
 
@@ -654,7 +647,7 @@ static int parse_entry(lua_State *L, bool from_file) {
   size_t desired_buffer_size = read_decode_buffer_size(L);
   if (argument_count == 2) {
     luaL_checktype(L, 2, LUA_TTABLE);
-    parse_decode_options(L, 2, max_depth, desired_buffer_size);
+    parse_decode_options(L, 2, max_depth, &desired_buffer_size);
   }
 
   decode_vm_state *vm_state = get_decode_vm_state(L);
@@ -731,19 +724,13 @@ format_active_implementation(char *buffer, size_t buffer_size,
     const auto &implementation = simdjson::get_active_implementation();
     std::string name = implementation->name();
     std::string description = implementation->description();
-    if (name.size() + description.size() + 3 >= buffer_size) {
+    int written = std::snprintf(buffer, buffer_size, "%s (%s)", name.c_str(),
+                                description.c_str());
+    if (written < 0 || static_cast<size_t>(written) >= buffer_size) {
+      buffer[0] = '\0';
       return false;
     }
-    size_t pos = 0;
-    std::memcpy(buffer + pos, name.data(), name.size());
-    pos += name.size();
-    buffer[pos++] = ' ';
-    buffer[pos++] = '(';
-    std::memcpy(buffer + pos, description.data(), description.size());
-    pos += description.size();
-    buffer[pos++] = ')';
-    buffer[pos] = '\0';
-    out_length = pos;
+    out_length = static_cast<size_t>(written);
     return true;
   } catch (...) {
     buffer[0] = '\0';
@@ -903,12 +890,10 @@ static int ParsedObject_atPointer(lua_State *L) {
                             : luaL_checklstring(L, 2, &pointer_len);
 
   int max_depth = read_max_decode_depth(L);
-  size_t desired_buffer_size = read_decode_buffer_size(L);
   if (argument_count == 3) {
     luaL_checktype(L, 3, LUA_TTABLE);
-    parse_decode_options(L, 3, max_depth, desired_buffer_size);
+    parse_decode_options(L, 3, max_depth, nullptr);
   }
-  (void)desired_buffer_size;
 
   const int initial_top = lua_gettop(L);
   decode_outcome outcome =

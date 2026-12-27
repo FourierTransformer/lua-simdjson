@@ -98,6 +98,7 @@ t:test("rejects invalid decode options and overflowing configuration values", fu
         function() simdjson.parseFile("jsonexamples/small/demo.json", {maxDepth = 0}) end,
         function() opened:atPointer("/a", {max_depth = 10}) end,
         function() opened:atPointer("/a", {maxDepth = 0}) end,
+        function() opened:atPointer("/a", {bufferSize = 1024}) end,
     }) do
         tested.assert_throws_exception({actual = fn})
     end
