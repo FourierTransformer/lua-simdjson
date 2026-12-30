@@ -93,6 +93,39 @@ The `open` and `parse` codeblocks should print out the same values. It's worth n
 
 This lazy style of using the simdjson data structure could also be used with array access in the future.
 
+### Decode Options
+`parse` and `parseFile` accept an optional second table argument for per-call tuning (`maxDepth` and `bufferSize`), and `ParsedObject:atPointer` accepts an optional second table argument for `maxDepth`:
+
+```lua
+local simdjson = require("simdjson")
+
+local data = simdjson.parse(json, {
+    maxDepth = 64,
+    bufferSize = 64 * 1024
+})
+
+local fileData = simdjson.parseFile("jsonexamples/twitter.json", {
+    maxDepth = 64,
+    bufferSize = 256 * 1024
+})
+
+local doc = simdjson.open(json)
+local sub = doc:atPointer("/Image/Thumbnail", { maxDepth = 16 })
+```
+
+The default maximum depth and retained buffer size can also be configured globally per Lua VM:
+
+```lua
+simdjson.setMaxDecodeDepth(1024)        -- default: 1024 (range: 1..1024)
+simdjson.setDecodeBufferSize(16 * 1024) -- default: 16 KiB (range: 1 B..64 MiB)
+
+local maxDepth = simdjson.getMaxDecodeDepth()
+local bufferSize = simdjson.getDecodeBufferSize()
+```
+
+- **`maxDepth`** caps the maximum nesting depth of JSON objects and arrays (default `1024`, maximum `1024`) to protect against deeply nested inputs.
+- **`bufferSize`** sets the retained capacity limit for the per-VM reusable decode buffer and parser (default `16 KiB`, maximum `64 MiB`). Payloads larger than `bufferSize` still parse normally, and any oversized allocation is automatically shrunk back after the call finishes (whether it succeeds or errors). Increase `bufferSize` to minimise reallocations when repeatedly decoding large documents, or keep it lower to bound steady-state memory usage.
+
 ## Encoding
 The `encode` method converts Lua values and tables into JSON strings. Its optional second argument is a table so that encoding options can be extended without changing the function signature.
 
